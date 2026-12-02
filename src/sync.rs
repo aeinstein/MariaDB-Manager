@@ -328,7 +328,7 @@ fn routine_sql(kind: Kind, name: &str, src: Option<&String>, tgt: Option<&String
         (None, Some(_)) => vec![format!("DROP {} {}", kind.sql(), qi(name))],
         (Some(s), Some(t)) if norm(s) == norm(t) => Vec::new(),
         (Some(s), Some(_)) if kind == Kind::View => {
-            vec![s.strip_prefix("CREATE ").map_or_else(|| s.clone(), |r| format!("CREATE OR REPLACE {r}"))]
+            vec![crate::db::or_replace(s)]
         }
         (Some(s), Some(_)) => vec![format!("DROP {} IF EXISTS {}", kind.sql(), qi(name)), s.clone()],
     }

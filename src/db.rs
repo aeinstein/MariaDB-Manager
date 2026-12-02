@@ -557,6 +557,19 @@ pub fn qs(s: &str) -> String {
     format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
 }
 
+/// `CREATE …` aus `SHOW CREATE` in `CREATE OR REPLACE …` umwandeln, damit sich die
+/// Definition einer vorhandenen Ansicht/Routine/eines Ereignisses erneut ausführen lässt.
+/// Andere Texte bleiben unverändert.
+pub fn or_replace(sql: &str) -> String {
+    let t = sql.trim_start();
+    let b = t.as_bytes();
+    let starts = |p: &[u8]| b.len() >= p.len() && b[..p.len()].eq_ignore_ascii_case(p);
+    if !starts(b"create ") || starts(b"create or replace ") {
+        return sql.to_string();
+    }
+    format!("CREATE OR REPLACE {}", &t[7..])
+}
+
 /// Teilt ein SQL-Skript in einzelne Statements. Beachtet Strings, Bezeichner,
 /// Kommentare und `DELIMITER`-Anweisungen.
 pub fn split_sql(src: &str) -> Vec<String> {
@@ -672,6 +685,19 @@ mod tests {
     fn split_basic() {
         let v = split_sql("SELECT 1; SELECT ';'; -- x;\nSELECT `a;b` FROM t");
         assert_eq!(v, vec!["SELECT 1", "SELECT ';'", "-- x;\nSELECT `a;b` FROM t"]);
+    }
+
+    #[test]
+    fn or_replace_prefix() {
+        assert_eq!(
+            or_replace("CREATE DEFINER=`root`@`localhost` FUNCTION `f`() RETURNS int RETURN 1"),
+            "CREATE OR REPLACE DEFINER=`root`@`localhost` FUNCTION `f`() RETURNS int RETURN 1"
+        );
+        assert_eq!(or_replace("CREATE AGGREGATE FUNCTION f() RETURNS int"), "CREATE OR REPLACE AGGREGATE FUNCTION f() RETURNS int");
+        assert_eq!(or_replace("create procedure p() select 1"), "CREATE OR REPLACE procedure p() select 1");
+        assert_eq!(or_replace("CREATE OR REPLACE VIEW v AS SELECT 1"), "CREATE OR REPLACE VIEW v AS SELECT 1");
+        assert_eq!(or_replace("ALTER EVENT e DISABLE"), "ALTER EVENT e DISABLE");
+        assert_eq!(or_replace("CREATED"), "CREATED");
     }
 
     #[test]

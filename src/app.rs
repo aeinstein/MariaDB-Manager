@@ -198,7 +198,9 @@ enum Pending {
     Databases,
     Objects(String),
     Exec { refresh_db: Option<String>, refresh_dbs: bool, what: String },
-    Ddl { db: Option<String>, name: String, delim: bool },
+    /// `replace`: `CREATE` → `CREATE OR REPLACE` (Ansichten, Routinen, Ereignisse),
+    /// damit die bearbeitete Definition das vorhandene Objekt ersetzt.
+    Ddl { db: Option<String>, name: String, delim: bool, replace: bool },
     /// Zeichensatz/Kollation und Tabellen einer Datenbank für den Bearbeiten-Dialog.
     DbOpts(String),
     /// Standard-Zeichensatz/-Kollation der DB, um eine Tabelle darauf zu konvertieren.
@@ -831,7 +833,7 @@ impl App {
                             followups.push((ci, db));
                         }
                     }
-                    Pending::Ddl { db, name, delim } => {
+                    Pending::Ddl { db, name, delim, replace } => {
                         if let Some(e) = res.error {
                             self.error = Some(e);
                             continue;
@@ -839,6 +841,7 @@ impl App {
                         let Some(rs) = res.set(0) else { continue };
                         let col = rs.columns.iter().position(|c| c.name.starts_with("Create "));
                         let ddl = col.and_then(|ci| rs.rows.first().and_then(|r| r[ci].clone())).unwrap_or_default();
+                        let ddl = if replace { crate::db::or_replace(&ddl) } else { ddl };
                         let text = if delim { format!("DELIMITER $$\n{ddl}$$\nDELIMITER ;\n") } else { format!("{ddl};\n") };
                         open_ddl.push((ci, db, name, text));
                     }
@@ -1276,7 +1279,8 @@ Trotzdem konvertieren? Dabei erhalten auch alle Textspalten                     
             Cat::Events => (format!("SHOW CREATE EVENT {fq}"), true),
             Cat::Queries => return,
         };
-        self.conns[i].send(Pending::Ddl { db: Some(db), name, delim }, None, vec![Stmt::plain(sql)], Mode::StopOnError);
+        let replace = cat != Cat::Tables;
+        self.conns[i].send(Pending::Ddl { db: Some(db), name, delim, replace }, None, vec![Stmt::plain(sql)], Mode::StopOnError);
     }
 
     // ------------------------------------------------------------------ UI-Teile
