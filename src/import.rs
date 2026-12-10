@@ -2,6 +2,8 @@
 //! erkannt, Vorschau der ersten 20 Zeilen, Ziel neue oder vorhandene Tabelle,
 //! Feldzuordnung mit Überspringen. Der eigentliche Import läuft auf einer eigenen
 //! Verbindung in einem Hintergrund-Thread (Mehrzeilen-INSERT in einer Transaktion).
+//! Wahlweise wird jede Zeile einzeln per `INSERT IGNORE` eingefügt; übersprungene
+//! Zeilen (z. B. doppelte Schlüssel) landen mit Grund in einem Bericht.
 
 use crate::db::{self, qi, ConnConfig, Mode, Stmt, Worker};
 use eframe::egui::{self, RichText};
@@ -389,12 +391,46 @@ struct Plan {
     cols: Vec<(usize, String, Kind)>,
     trim: bool,
     empty_null: bool,
+    /// Jede Zeile einzeln mit `INSERT IGNORE` einfügen und Übersprungenes melden.
+    ignore: bool,
+}
+
+/// Eine beim `INSERT IGNORE` übersprungene Zeile.
+struct Skipped {
+    /// Datenzeile, 1-basiert (ohne Kopfzeile)
+    row: usize,
+    reason: String,
+    values: String,
+}
+
+/// Ergebnis eines erfolgreichen Imports.
+struct Report {
+    inserted: u64,
+    skipped: Vec<Skipped>,
 }
 
 struct Job {
     rows: Arc<AtomicU64>,
     cancel: Arc<AtomicBool>,
-    rx: mpsc::Receiver<Result<u64, String>>,
+    rx: mpsc::Receiver<Result<Report, String>>,
+}
+
+/// Parameter einer Datenzeile in Reihenfolge der Zielspalten.
+fn row_params(plan: &Plan, r: &[String], out: &mut Vec<mysql::Value>) {
+    for (src, _, kind) in &plan.cols {
+        let v = r.get(*src).and_then(|v| convert(v, *kind, plan.trim, plan.empty_null));
+        out.push(v.map(mysql::Value::from).unwrap_or(mysql::Value::NULL));
+    }
+}
+
+/// Rohwerte der zugeordneten Quellspalten für den Bericht (gekürzt).
+fn row_summary(plan: &Plan, r: &[String]) -> String {
+    let s = plan.cols.iter().map(|(src, _, _)| r.get(*src).map(String::as_str).unwrap_or("")).collect::<Vec<_>>().join("; ");
+    if s.chars().count() > 200 {
+        format!("{}…", s.chars().take(200).collect::<String>())
+    } else {
+        s
+    }
 }
 
 fn start(cfg: ConnConfig, plan: Plan, data: Vec<Vec<String>>, ctx: egui::Context) -> Job {
@@ -413,7 +449,7 @@ fn start(cfg: ConnConfig, plan: Plan, data: Vec<Vec<String>>, ctx: egui::Context
     Job { rows, cancel, rx }
 }
 
-fn run(cfg: &ConnConfig, plan: &Plan, data: &[Vec<String>], rows: &AtomicU64, cancel: &AtomicBool, ctx: &egui::Context) -> Result<u64, String> {
+fn run(cfg: &ConnConfig, plan: &Plan, data: &[Vec<String>], rows: &AtomicU64, cancel: &AtomicBool, ctx: &egui::Context) -> Result<Report, String> {
     let mut c = db::connect(cfg).map_err(|e| format!("Verbindung fehlgeschlagen: {e}"))?;
     c.query_drop(format!("USE {}", qi(&plan.db))).map_err(|e| e.to_string())?;
     if let Some(sql) = &plan.create {
@@ -422,28 +458,58 @@ fn run(cfg: &ConnConfig, plan: &Plan, data: &[Vec<String>], rows: &AtomicU64, ca
     let ncols = plan.cols.len().max(1);
     let chunk = (60_000 / ncols).clamp(1, 1000);
     let head = format!(
-        "INSERT INTO {} ({}) VALUES ",
+        "INSERT {}INTO {} ({}) VALUES ",
+        if plan.ignore { "IGNORE " } else { "" },
         qi(&plan.table),
         plan.cols.iter().map(|c| qi(&c.1)).collect::<Vec<_>>().join(", ")
     );
     let one = format!("({})", vec!["?"; plan.cols.len()].join(", "));
+    const ABORTED: &str = "Import abgebrochen – keine Daten übernommen.";
     c.query_drop("START TRANSACTION").map_err(|e| e.to_string())?;
-    let res = (|| -> Result<u64, String> {
+    let res = (|| -> Result<Report, String> {
         if plan.clear {
             c.query_drop(format!("DELETE FROM {}", qi(&plan.table))).map_err(|e| format!("Daten löschen: {e}"))?;
+        }
+        if plan.ignore {
+            // Jede Zeile einzeln, damit nur die betroffenen Zeilen übersprungen werden
+            let sql = format!("{head}{one}");
+            let mut rep = Report { inserted: 0, skipped: Vec::new() };
+            for (i, r) in data.iter().enumerate() {
+                if i % 200 == 0 {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(ABORTED.into());
+                    }
+                    rows.store(i as u64, Ordering::Relaxed);
+                    ctx.request_repaint();
+                }
+                let mut params: Vec<mysql::Value> = Vec::with_capacity(plan.cols.len());
+                row_params(plan, r, &mut params);
+                c.exec_drop(&sql, params).map_err(|e| format!("Fehler in Datenzeile {}: {e}", i + 1))?;
+                if c.affected_rows() > 0 {
+                    rep.inserted += 1;
+                } else {
+                    let warn: Vec<(String, u32, String)> = c.query("SHOW WARNINGS").unwrap_or_default();
+                    let reason = warn.into_iter().map(|w| w.2).collect::<Vec<_>>().join(" | ");
+                    rep.skipped.push(Skipped {
+                        row: i + 1,
+                        reason: if reason.is_empty() { "übersprungen (keine Meldung)".into() } else { reason },
+                        values: row_summary(plan, r),
+                    });
+                }
+            }
+            rows.store(data.len() as u64, Ordering::Relaxed);
+            ctx.request_repaint();
+            return Ok(rep);
         }
         let mut n = 0u64;
         for (k, part) in data.chunks(chunk).enumerate() {
             if cancel.load(Ordering::Relaxed) {
-                return Err("Import abgebrochen – keine Daten übernommen.".into());
+                return Err(ABORTED.into());
             }
             let sql = format!("{head}{}", vec![one.as_str(); part.len()].join(", "));
             let mut params: Vec<mysql::Value> = Vec::with_capacity(part.len() * plan.cols.len());
             for r in part {
-                for (src, _, kind) in &plan.cols {
-                    let v = r.get(*src).and_then(|v| convert(v, *kind, plan.trim, plan.empty_null));
-                    params.push(v.map(mysql::Value::from).unwrap_or(mysql::Value::NULL));
-                }
+                row_params(plan, r, &mut params);
             }
             c.exec_drop(&sql, params).map_err(|e| {
                 let from = k * chunk + 1;
@@ -453,7 +519,7 @@ fn run(cfg: &ConnConfig, plan: &Plan, data: &[Vec<String>], rows: &AtomicU64, ca
             rows.store(n, Ordering::Relaxed);
             ctx.request_repaint();
         }
-        Ok(n)
+        Ok(Report { inserted: n, skipped: Vec::new() })
     })();
     match res {
         Ok(n) => {
@@ -511,6 +577,7 @@ pub struct ImportWizard {
     tables: Vec<String>,
     table: String,
     clear: bool,
+    ignore: bool,
     trim: bool,
     empty_null: bool,
     add_id: bool,
@@ -525,7 +592,7 @@ pub struct ImportWizard {
     loading_cols: bool,
     // Import
     job: Option<Job>,
-    result: Option<Result<u64, String>>,
+    result: Option<Result<Report, String>>,
     done: Option<String>,
 }
 
@@ -566,6 +633,7 @@ impl ImportWizard {
             tables: Vec::new(),
             table: table.unwrap_or_default().to_string(),
             clear: false,
+            ignore: false,
             trim: true,
             empty_null: true,
             add_id: false,
@@ -759,6 +827,7 @@ impl ImportWizard {
             cols,
             trim: self.trim,
             empty_null: self.empty_null,
+            ignore: self.ignore && !self.new_table,
         })
     }
 
@@ -976,6 +1045,11 @@ impl ImportWizard {
                 ui.add_space(24.0);
                 ui.checkbox(&mut self.clear, "Vorhandene Daten vorher löschen");
             });
+            ui.horizontal(|ui| {
+                ui.add_space(24.0);
+                ui.checkbox(&mut self.ignore, "Zeilen einzeln mit INSERT IGNORE einfügen (doppelte Datensätze überspringen)")
+                    .on_hover_text("Langsamer als der Mehrzeilen-Import; übersprungene Zeilen werden nach dem Import mit Grund aufgelistet.");
+            });
         });
         if changed {
             self.load_cols();
@@ -1087,6 +1161,9 @@ impl ImportWizard {
             "Zuordnung: {}",
             plan.cols.iter().map(|(s, t, _)| format!("{} → {t}", self.src_names[*s])).collect::<Vec<_>>().join(", ")
         ));
+        if plan.ignore {
+            ui.weak("Jede Zeile wird einzeln mit INSERT IGNORE eingefügt; doppelte Datensätze werden übersprungen und unten aufgeführt.");
+        }
         ui.weak("Der Import läuft in einer Transaktion – bei einem Fehler werden keine Zeilen übernommen.");
         ui.add_space(8.0);
         match (&self.job, &self.result) {
@@ -1101,8 +1178,17 @@ impl ImportWizard {
                 let p = j.rows.load(Ordering::Relaxed) as f32 / self.data.len().max(1) as f32;
                 ui.add(egui::ProgressBar::new(p).show_percentage());
             }
-            (None, Some(Ok(n))) => {
-                ui.colored_label(egui::Color32::from_rgb(0x2e, 0x9e, 0x44), format!("✔ {n} Zeilen importiert."));
+            (None, Some(Ok(rep))) => {
+                let txt = if plan.ignore {
+                    format!("✔ {} Zeilen importiert, {} übersprungen.", rep.inserted, rep.skipped.len())
+                } else {
+                    format!("✔ {} Zeilen importiert.", rep.inserted)
+                };
+                ui.colored_label(egui::Color32::from_rgb(0x2e, 0x9e, 0x44), txt);
+                if !rep.skipped.is_empty() {
+                    ui.add_space(6.0);
+                    skipped_table(ui, &rep.skipped);
+                }
             }
             (None, res) => {
                 if let Some(Err(e)) = res {
@@ -1115,6 +1201,51 @@ impl ImportWizard {
             }
         }
     }
+}
+
+/// Bericht der beim `INSERT IGNORE` übersprungenen Zeilen.
+fn skipped_table(ui: &mut egui::Ui, skipped: &[Skipped]) {
+    ui.horizontal(|ui| {
+        ui.strong(format!("Übersprungene Zeilen ({})", skipped.len()));
+        if ui.button("Bericht kopieren").on_hover_text("Tabgetrennt: Datenzeile, Grund, Werte").clicked() {
+            let mut s = String::from("Datenzeile\tGrund\tWerte\n");
+            for k in skipped {
+                s.push_str(&format!("{}\t{}\t{}\n", k.row, k.reason, k.values.replace(['\t', '\r', '\n'], " ")));
+            }
+            ui.ctx().copy_text(s);
+        }
+    });
+    TableBuilder::new(ui)
+        .id_salt("imp_skipped")
+        .striped(true)
+        .resizable(true)
+        .auto_shrink([false, false])
+        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+        .column(Column::initial(80.0).at_least(50.0))
+        .column(Column::initial(320.0).at_least(80.0).clip(true))
+        .column(Column::remainder().at_least(120.0).clip(true))
+        .header(crate::grid::header_h(), |mut h| {
+            for t in ["Datenzeile", "Grund", "Werte"] {
+                h.col(|ui| {
+                    ui.strong(t);
+                });
+            }
+        })
+        .body(|b| {
+            b.rows(crate::grid::row_h(), skipped.len(), |mut row| {
+                let k = &skipped[row.index()];
+                row.col(|ui| {
+                    ui.label(k.row.to_string());
+                });
+                row.col(|ui| {
+                    ui.add(egui::Label::new(&k.reason).truncate()).on_hover_text(&k.reason);
+                });
+                row.col(|ui| {
+                    let v = k.values.replace(['\r', '\n'], "↵");
+                    ui.add(egui::Label::new(&v).truncate()).on_hover_text(v);
+                });
+            });
+        });
 }
 
 fn preview_table(ui: &mut egui::Ui, id: &str, rows: &[Vec<String>], header: bool) {
@@ -1241,12 +1372,46 @@ mod tests {
             cols: vec![(0, "id".into(), Kind::Number), (1, "name".into(), Kind::Text), (2, "preis".into(), Kind::Number), (3, "datum".into(), Kind::Date)],
             trim: true,
             empty_null: true,
+            ignore: false,
         };
-        let n = run(&cfg, &plan, &rows, &AtomicU64::new(0), &AtomicBool::new(false), &egui::Context::default()).unwrap();
-        assert_eq!(n, 2);
+        let rep = run(&cfg, &plan, &rows, &AtomicU64::new(0), &AtomicBool::new(false), &egui::Context::default()).unwrap();
+        assert_eq!(rep.inserted, 2);
+        assert!(rep.skipped.is_empty());
         let r: Vec<(String, String, String)> =
             c.query("SELECT name, CAST(preis AS CHAR), CAST(datum AS CHAR) FROM shop.mdbm_import_test ORDER BY id").unwrap();
         assert_eq!(r[1], ("Birne; groß".into(), "2.10".into(), "2025-01-01".into()));
         c.query_drop("DROP TABLE shop.mdbm_import_test").unwrap();
+    }
+
+    /// Gegen echten Server: INSERT IGNORE zeilenweise, Duplikate landen im Bericht.
+    #[test]
+    fn itest_import_ignore() {
+        use crate::db::itest::{cfg, shop_lock};
+        let Some(cfg) = cfg() else { return };
+        let _lock = shop_lock();
+        let mut c = db::connect(&cfg).unwrap();
+        c.query_drop("DROP TABLE IF EXISTS shop.mdbm_import_ign").unwrap();
+        c.query_drop("CREATE TABLE shop.mdbm_import_ign (id INT PRIMARY KEY, name VARCHAR(50))").unwrap();
+        c.query_drop("INSERT INTO shop.mdbm_import_ign VALUES (1, 'alt')").unwrap();
+        // Zeile 1: vorhanden, Zeile 2: neu, Zeile 3: doppelt innerhalb der Datei
+        let rows = parse("1;Apfel\n2;Birne\n2;Kirsche\n", ';', Some('"'), Eol::Auto, usize::MAX);
+        let plan = Plan {
+            db: "shop".into(),
+            table: "mdbm_import_ign".into(),
+            create: None,
+            clear: false,
+            cols: vec![(0, "id".into(), Kind::Number), (1, "name".into(), Kind::Text)],
+            trim: true,
+            empty_null: true,
+            ignore: true,
+        };
+        let rep = run(&cfg, &plan, &rows, &AtomicU64::new(0), &AtomicBool::new(false), &egui::Context::default()).unwrap();
+        assert_eq!(rep.inserted, 1);
+        assert_eq!(rep.skipped.iter().map(|s| s.row).collect::<Vec<_>>(), vec![1, 3]);
+        assert!(rep.skipped.iter().all(|s| s.reason.contains("Duplicate")), "{:?}", rep.skipped.iter().map(|s| &s.reason).collect::<Vec<_>>());
+        assert_eq!(rep.skipped[1].values, "2; Kirsche");
+        let r: Vec<(i32, String)> = c.query("SELECT id, name FROM shop.mdbm_import_ign ORDER BY id").unwrap();
+        assert_eq!(r, vec![(1, "alt".into()), (2, "Birne".into())]);
+        c.query_drop("DROP TABLE shop.mdbm_import_ign").unwrap();
     }
 }
