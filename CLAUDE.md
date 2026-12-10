@@ -22,7 +22,7 @@ mariadb -uroot -p --default-character-set=utf8mb4 < tests/testdata.sql   # legt 
 MDBM_TEST_HOST=127.0.0.1 MDBM_TEST_USER=root MDBM_TEST_PASS=… cargo test -- --nocapture
 ```
 
-Ohne `MDBM_TEST_HOST` kehren die Integrationstests sofort zurück und gelten als **bestanden** – ein grünes `cargo test` sagt dann nichts über DB-Verhalten aus. Die Helfer `cfg()` und `wait()` liegen in `db::itest` (`src/db.rs`) und werden auch von `users.rs` genutzt. CI (`.github/workflows/ci.yml`) testet gegen MariaDB 10.11, 11.8 und 12.3; ein Tag `v*` erzeugt ein GitHub-Release.
+Ohne `MDBM_TEST_HOST` kehren die Integrationstests sofort zurück und gelten als **bestanden** – ein grünes `cargo test` sagt dann nichts über DB-Verhalten aus. Die Helfer `cfg()` und `wait()` liegen in `db::itest` (`src/db.rs`) und werden auch von `users.rs` genutzt. CI (`.github/workflows/ci.yml`) testet gegen MariaDB 10.11, 11.8 und 12.3; ein Tag `v*` erzeugt ein GitHub-Release. Die Release-Builds (Linux/Windows/macOS) laufen nur für Tags `v*` oder bei manuellem Start, ein Push auf `master` führt nur die Tests aus.
 
 ## Architektur
 
