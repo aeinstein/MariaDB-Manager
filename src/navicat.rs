@@ -40,6 +40,8 @@ impl Report {
 // ------------------------------------------------------------------ Passwort
 
 /// Navicat ≤ 11: Blowfish mit Schlüssel SHA1("3DC5CA39") in einem eigenen CBC-Modus.
+/// Nur unter Windows gebraucht (Registry), in Tests überall.
+#[cfg(any(windows, test))]
 mod crypt {
     use blowfish::cipher::{generic_array::GenericArray, BlockDecrypt, BlockEncrypt, KeyInit};
     use blowfish::Blowfish;
@@ -103,11 +105,13 @@ mod crypt {
     }
 }
 
-pub use crypt::decrypt;
+#[cfg(any(windows, test))]
+use crypt::decrypt;
 
 // ------------------------------------------------------------------ Suchen
 
 /// Navicat legt Dateien unter „Program Files“ an; ohne Admin-Rechte landen sie im VirtualStore.
+#[cfg(windows)]
 fn resolve_dir(p: &str) -> Option<PathBuf> {
     let p = p.trim();
     if p.is_empty() {
@@ -125,6 +129,7 @@ fn resolve_dir(p: &str) -> Option<PathBuf> {
 }
 
 /// Anzahl `.sql`-Dateien in den Datenbank-Unterordnern.
+#[cfg(windows)]
 fn count_queries(dir: &Path) -> usize {
     let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
     rd.filter_map(|e| e.ok())
